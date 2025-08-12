@@ -1,0 +1,378 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+<title>Finger Skate — Prototype</title>
+<style>
+  :root{ --bg:#101217; --ui:#e6e6e6; --muted:#9aa1a8 }
+  html,body{ height:100%; margin:0; background:var(--bg); color:var(--ui); font-family:Inter,system-ui,Arial,sans-serif; -webkit-tap-highlight-color: transparent;}
+  #container{ display:flex; flex-direction:column; align-items:center; padding:12px;}
+  canvas{ image-rendering: pixelated; background: linear-gradient(#7db9ff 0%, #4a8ae6 100%); border-radius:8px; box-shadow: 0 10px 30px rgba(0,0,0,0.6); }
+  header{ width:100%; max-width:720px; display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; }
+  .ui { text-align:left; }
+  .score{ font-size:18px; font-weight:700; color:var(--ui) }
+  .muted{ color:var(--muted); font-size:13px; }
+  .controls{ font-size:13px; color:var(--muted); margin-top:6px; }
+  footer{ margin-top:8px; color:var(--muted); font-size:13px; }
+  button { background:#ffcc66;border:none;padding:8px 12px;border-radius:6px;font-weight:700;cursor:pointer; }
+  @media (max-width:520px){ header{ flex-direction:column; align-items:flex-start; gap:6px } }
+</style>
+</head>
+<body>
+  <div id="container">
+    <header>
+      <div class="ui">
+        <div class="score" id="score">Score: 0</div>
+        <div class="muted" id="combo">Combo: x1 • Best: 0</div>
+        <div class="controls">Controls: Tap/flick = pop • Swipe left/right in air = spin • Drag = move</div>
+      </div>
+      <div>
+        <button id="restart">Restart</button>
+      </div>
+    </header>
+
+    <!-- Canvas: we render pixel-art at a small internal resolution, then scale up -->
+    <canvas id="game"></canvas>
+
+    <footer>Prototype — pixel art + gestures. Built for quick iteration.</footer>
+  </div>
+
+<script>
+/*
+ Finger Skate — HTML5 prototype
+ - Pixel-art rendering (internal low res scaled up)
+ - Gesture controls: tap/flick = ollie/pop, swipe while airborne = spin, drag on ground = move
+ - Simple physics, combo scoring, basic sounds (WebAudio)
+*/
+
+// ---------- Config ----------
+const INTERNAL_W = 160;  // low-res pixel width
+const INTERNAL_H = 100;  // low-res pixel height
+const SCALE_DESKTOP = 4; // default scale (will be adjusted)
+const GRAVITY = 1200;    // px/sec^2 (internal pixels)
+const OLLIE_VY = -420;   // initial pop velocity
+const MOVE_SPEED = 160;  // px/sec
+const MAX_SPIN_VEL = 960; // degrees/sec internal (we'll use degrees for readability)
+const SPIN_POINTS_PER_180 = 50;
+const PERFECT_LAND_ANGLE = 20; // degrees tolerance for a perfect landing
+const CANVAS_ASPECT = INTERNAL_W / INTERNAL_H;
+
+// ---------- Setup canvas ----------
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+canvas.style.width = '';
+canvas.style.height = '';
+
+function resizeCanvas() {
+  // Fit within container and phone width while keeping pixel scale integer
+  const containerWidth = Math.min(window.innerWidth - 28, 720);
+  // choose scale so internal width * scale <= containerWidth
+  let scale = Math.floor(containerWidth / INTERNAL_W);
+  if (scale < 2) scale = 2;
+  // but adjust for very wide screens
+  if (window.innerWidth > 900) scale = SCALE_DESKTOP;
+
+  canvas.width = INTERNAL_W;
+  canvas.height = INTERNAL_H;
+  canvas.style.width = (INTERNAL_W * scale) + 'px';
+  canvas.style.height = (INTERNAL_H * scale) + 'px';
+}
+window.addEventListener('resize', resizeCanvas);
+resizeCanvas();
+
+// ---------- Simple pixel-art helper ----------
+function drawPixelRect(x,y,w,h,color){
+  ctx.fillStyle = color;
+  ctx.fillRect(Math.round(x),Math.round(y),Math.round(w),Math.round(h));
+}
+
+// ---------- Sound (simple WebAudio beeps) ----------
+const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+function beep(freq=440, dur=0.06, type='sine', gain=0.12){
+  try {
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = type;
+    o.frequency.value = freq;
+    g.gain.value = gain;
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start();
+    g.gain.setValueAtTime(gain, audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+    o.stop(audioCtx.currentTime + dur + 0.02);
+  } catch(e){ /* audio may be blocked until user interacts */ }
+}
+
+// ---------- Game state ----------
+let score = 0;
+let best = 0;
+let combo = 0;
+let comboMultiplier = 1;
+const uiScore = document.getElementById('score');
+const uiCombo = document.getElementById('combo');
+const restartBtn = document.getElementById('restart');
+
+function updateUI(){
+  uiScore.textContent = `Score: ${score}`;
+  uiCombo.textContent = `Combo: x${comboMultiplier} • Best: ${best}`;
+}
+
+// ---------- Player / board physics (internal pixels) ----------
+const player = {
+  x: INTERNAL_W * 0.5,
+  y: INTERNAL_H - 18,   // baseline y (top of skateboard)
+  vx: 0,
+  vy: 0,
+  onGround: true,
+  width: 18,
+  height: 3,
+  boardAngle: 0,       // degrees - visual rotation
+  angularVel: 0,       // degrees/sec (spin)
+  facing: 1,           // 1 right, -1 left
+  inAirSince: 0,
+  performingManual: false
+};
+
+// ---------- Simple environment: a flat park with obstacles (ramps) ----------
+const ramps = [
+  // ramp {x, w, height}  (simple aesthetic only)
+  {x: 26, w: 18, h: 8},
+  {x: 86, w: 22, h: 10},
+  {x: 126, w: 20, h: 6}
+];
+
+// ---------- Tricks bookkeeping ----------
+let currentTrick = {
+  spinAccum: 0,      // degrees rotated while in air (absolute)
+  performed: false   // whether we popped this air
+};
+
+// ---------- Input: touch & mouse gesture handling ----------
+let pointerDown = false;
+let pointerId = null;
+let startX = 0, startY = 0, startTime = 0;
+let lastX = 0, lastY = 0;
+let isDrag = false;
+const TAP_MAX_TIME = 220;   // ms for a tap (flick/pop)
+const TAP_MAX_DIST = 18;    // px in internal coords
+const SWIPE_MIN_DIST = 10;  // px for a swipe to register trick
+
+function toInternal(pxClientX, pxClientY){
+  // Map client coords to internal canvas pixel coords
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = canvas.width / rect.width;
+  const scaleY = canvas.height / rect.height;
+  return {
+    x: (pxClientX - rect.left) * scaleX,
+    y: (pxClientY - rect.top) * scaleY
+  };
+}
+
+function onPointerStart(e){
+  if (e.touches && e.touches.length > 0) {
+    const t = e.touches[0];
+    pointerId = t.identifier;
+    pointerDown = true;
+    const p = toInternal(t.clientX, t.clientY);
+    startX = lastX = p.x; startY = lastY = p.y; startTime = performance.now(); isDrag = false;
+  } else {
+    pointerDown = true;
+    const p = toInternal(e.clientX, e.clientY);
+    startX = lastX = p.x; startY = lastY = p.y; startTime = performance.now(); isDrag = false;
+  }
+  // resume audio context on first touch (required on mobile)
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+}
+
+function onPointerMove(e){
+  if (!pointerDown) return;
+  let p;
+  if (e.touches && e.touches.length > 0){
+    p = toInternal(e.touches[0].clientX, e.touches[0].clientY);
+  } else {
+    p = toInternal(e.clientX, e.clientY);
+  }
+  const dx = p.x - lastX, dy = p.y - lastY;
+  lastX = p.x; lastY = p.y;
+  // If dragging on ground (long hold and slight move), move the player
+  if (player.onGround && Math.hypot(p.x - startX, p.y - startY) > 6) isDrag = true;
+  if (isDrag && player.onGround){
+    // set target x to finger x
+    player.x = Math.max(player.width/2, Math.min(INTERNAL_W - player.width/2, p.x));
+  }
+}
+
+function onPointerEnd(e){
+  if (!pointerDown) return;
+  pointerDown = false;
+  const now = performance.now();
+  const dt = now - startTime;
+  const dx = lastX - startX, dy = lastY - startY;
+  const dist = Math.hypot(dx,dy);
+
+  if (!isDrag && player.onGround && dt < TAP_MAX_TIME && dist < TAP_MAX_DIST){
+    // Quick tap on ground -> pop/ollie
+    pop();
+  } else if (!isDrag && !player.onGround && dist > SWIPE_MIN_DIST){
+    // In air, a swipe triggers spin: horizontal swipe influences spin speed; vertical swipe can alter flick
+    const angle = Math.atan2(dy, dx) * 180 / Math.PI;
+    triggerAirSwipe(dx, dy, dist, angle);
+  } else if (isDrag && player.onGround){
+    // ended a drag; small beep
+    beep(400, 0.04, 'sine', 0.06);
+  }
+}
+
+// Register both touch and mouse for cross-device
+canvas.addEventListener('touchstart', onPointerStart, {passive:true});
+canvas.addEventListener('touchmove', onPointerMove, {passive:true});
+canvas.addEventListener('touchend', onPointerEnd);
+canvas.addEventListener('mousedown', onPointerStart);
+window.addEventListener('mousemove', onPointerMove);
+window.addEventListener('mouseup', onPointerEnd);
+
+// Also support keyboard for testing
+window.addEventListener('keydown', (e) => {
+  if (e.key === ' ' || e.key === 'ArrowUp') pop();
+  if (e.key === 'ArrowLeft') player.x -= 6;
+  if (e.key === 'ArrowRight') player.x += 6;
+});
+
+// ---------- Actions ----------
+function pop(){
+  if (!player.onGround) return; // can't pop while in air
+  player.vy = OLLIE_VY;
+  player.onGround = false;
+  player.inAirSince = performance.now();
+  currentTrick.spinAccum = 0;
+  currentTrick.performed = true;
+  beep(720, 0.06, 'square', 0.12);
+}
+
+function triggerAirSwipe(dx, dy, dist, angle){
+  // Horizontal swipe: add angular velocity based on dx
+  const sign = dx > 0 ? 1 : -1;
+  // magnitude scaled by distance
+  const spin = Math.min(MAX_SPIN_VEL, Math.abs(dx) * 20 + Math.abs(dy) * 4);
+  player.angularVel += sign * spin;
+  // cap angularVel
+  if (player.angularVel > MAX_SPIN_VEL) player.angularVel = MAX_SPIN_VEL;
+  if (player.angularVel < -MAX_SPIN_VEL) player.angularVel = -MAX_SPIN_VEL;
+  // reward a small sound
+  beep(560 + sign*80, 0.05, 'sawtooth', 0.08);
+}
+
+// ---------- Landing scoring ----------
+function landCheck(){
+  // We consider a landing if player.y >= baseline and vy >= 0
+  const baseline = INTERNAL_H - 18;
+  if (player.y >= baseline && !player.onGround){
+    // Evaluate landing quality
+    const absAngle = Math.abs(normalizeAngle(player.boardAngle));
+    const perfect = absAngle <= PERFECT_LAND_ANGLE && Math.abs(player.vy) < 220;
+    const spinDeg = Math.abs(currentTrick.spinAccum);
+    const full180s = Math.floor(spinDeg / 180);
+    if (currentTrick.performed && full180s > 0){
+      const gained = full180s * SPIN_POINTS_PER_180 * comboMultiplier;
+      score += gained;
+      combo = combo + full180s;
+      comboMultiplier = 1 + Math.floor(combo / 3); // multiplier increases every 3 tricks
+      beep(880, 0.08, 'triangle', 0.12);
+    } else if (currentTrick.performed){
+      // small pop if did an air but no spins
+      score += 10 * comboMultiplier;
+      beep(660, 0.05, 'sine', 0.09);
+    }
+
+    if (perfect){
+      score += 25 * comboMultiplier;
+      // satisfying chirp
+      beep(1100, 0.06, 'sine', 0.14);
+    }
+
+    // On failed / heavy land (big angle or high speed), break combo
+    const badLanding = absAngle > 60 || Math.abs(player.vy) > 420;
+    if (badLanding){
+      // Wipeout
+      combo = 0;
+      comboMultiplier = 1;
+      score = Math.max(0, score - 15);
+      beep(160, 0.18, 'sine', 0.18); // low thud sound
+    }
+
+    if (score > best) best = score;
+    updateUI();
+    // reset
+    currentTrick.performed = false;
+    currentTrick.spinAccum = 0;
+    player.angularVel = 0;
+    player.boardAngle = 0;
+    player.vy = 0;
+    player.onGround = true;
+  }
+}
+
+// Helper to normalize angle to [-180,180]
+function normalizeAngle(deg){
+  let a = ((deg + 180) % 360) - 180;
+  return a;
+}
+
+// ---------- Main update loop ----------
+let lastTs = 0;
+function update(ts){
+  if (!lastTs) lastTs = ts;
+  const dt = Math.min(0.03, (ts - lastTs) / 1000);
+  lastTs = ts;
+
+  // Apply gravity
+  if (!player.onGround){
+    player.vy += GRAVITY * dt;
+    player.y += player.vy * dt;
+    // apply angular motion
+    player.boardAngle += player.angularVel * dt;
+    currentTrick.spinAccum += Math.abs(player.angularVel) * dt;
+    // simple air control: tilt board slightly with angularVel
+    // if player falls below baseline, clamp and trigger landing
+    const baseline = INTERNAL_H - 18;
+    if (player.y >= baseline){
+      player.y = baseline;
+      landCheck();
+    }
+  } else {
+    // ground friction: damp angularVel and vy
+    player.vy = 0;
+    player.boardAngle = 0;
+    player.angularVel *= 0.8;
+  }
+
+  // keep player within bounds
+  player.x = Math.max(player.width/2, Math.min(INTERNAL_W - player.width/2, player.x));
+
+  // aesthetic floating of ramps / camera shake (omitted)
+
+  render();
+
+  // next frame
+  requestAnimationFrame(update);
+}
+
+// ---------- Render (pixel style) ----------
+function render(){
+  // clear low-res canvas
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+
+  // sky gradient (done by CSS background but we draw a horizon)
+  // draw ground
+  drawPixelRect(0, INTERNAL_H - 18, INTERNAL_W, 18, '#2b2b2b');
+
+  // draw ramps (simple pixel boxes)
+  for (const r of ramps){
+    drawPixelRect(r.x, INTERNAL_H - 18 - r.h, r.w, r.h, '#8b6b3b');
+    // top stripe
+    drawPixelRect(r.x, INTERNAL_H - 18 - r.h - 2, r.w, 2, '#bfa27a');
+  }
+
+  // draw rails / obstacles
+  draw
